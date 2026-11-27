@@ -11,7 +11,6 @@ import (
 	"github.com/metacubex/sing-tun/internal/gtcpip/header"
 	rawfile "github.com/metacubex/sing-tun/internal/rawfile_darwin"
 	"github.com/metacubex/sing/common"
-	"github.com/metacubex/sing/common/buf"
 	E "github.com/metacubex/sing/common/exceptions"
 	N "github.com/metacubex/sing/common/network"
 
@@ -19,8 +18,7 @@ import (
 )
 
 const (
-	goWakeIdent            = 0
-	goEngineInlineTransmit = true
+	goEngineTransmits = true
 
 	goDarwinTransmitBatch = 64
 	goDarwinBatchHeader   = 128
@@ -51,27 +49,21 @@ const (
 )
 
 type goDarwinIO struct {
-	stack                 *Go
-	tunFd                 int
-	kqueueFd              int
-	transmitAccess        *sync.Mutex
-	receiveBuffers        []*buf.Buffer
-	readWaitOptions       N.ReadWaitOptions
-	receiveIovecs         []unix.Iovec
-	messageHeaders        []rawfile.MsgHdrX
-	events                [goSocketEventBatch + 3]unix.Kevent_t
-	changes               [2]unix.Kevent_t
-	wakeEvent             [1]unix.Kevent_t
-	transmitWritableEvent [1]unix.Kevent_t
-	transmitWritable      atomic.Bool
-	receiveBatch          int
-	transmitIovecs        []unix.Iovec
-	socketTokens          []uint32
-	socketInterests       []uint8
-	droppedEngineFrames   goDropCounter
-	droppedBatchFrames    goDropCounter
-	leakedClusters        goDropCounter
-	closing               atomic.Bool
+	stack *Go
+	tunFd int
+	goPoller
+	transmitAccess      *sync.Mutex
+	receiveSlots        goReadSlots
+	receiveIovecs       []unix.Iovec
+	messageHeaders      []rawfile.MsgHdrX
+	transmitWritable    atomic.Bool
+	blocked             goBlockedWriters
+	receiveBatch        int
+	transmitIovecs      []unix.Iovec
+	droppedEngineFrames goDropCounter
+	droppedBatchFrames  goDropCounter
+	leakedClusters      goDropCounter
+	closing             atomic.Bool
 
 	batchHeaders  []byte
 	batchIovecs   []unix.Iovec
@@ -115,26 +107,10 @@ func (o *goDarwinIO) start() error {
 	if err != nil {
 		o.stack.logger.Warn(E.Cause(err, "go: set UTUN_OPT_MAX_PENDING_PACKETS"))
 	}
-	kqueueFd, err := unix.Kqueue()
-	if err != nil {
-		return E.Cause(err, "go: create kqueue")
-	}
-	registrations := []unix.Kevent_t{
-		{Ident: uint64(o.tunFd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD | unix.EV_ENABLE},
-		{Ident: goWakeIdent, Filter: unix.EVFILT_USER, Flags: unix.EV_ADD | unix.EV_ENABLE | unix.EV_CLEAR},
-	}
-	_, err = unix.Kevent(kqueueFd, registrations, nil, nil)
-	if err != nil {
-		unix.Close(kqueueFd)
-		return E.Cause(err, "go: register kqueue events")
-	}
-	o.kqueueFd = kqueueFd
-	o.wakeEvent[0] = unix.Kevent_t{Ident: goWakeIdent, Filter: unix.EVFILT_USER, Fflags: unix.NOTE_TRIGGER}
-	o.transmitWritableEvent[0] = unix.Kevent_t{Ident: uint64(o.tunFd), Filter: unix.EVFILT_WRITE, Flags: unix.EV_ADD | unix.EV_ENABLE | unix.EV_ONESHOT}
-	o.receiveIovecs = make([]unix.Iovec, goReadBatch)
-	o.messageHeaders = make([]rawfile.MsgHdrX, goReadBatch)
+	o.receiveIovecs = make([]unix.Iovec, o.stack.profile.readBatch)
+	o.messageHeaders = make([]rawfile.MsgHdrX, o.stack.profile.readBatch)
 	o.transmitIovecs = make([]unix.Iovec, 0, 8)
-	o.receiveBatch = goReceiveBatchMin
+	o.receiveBatch = o.stack.profile.receiveBatchMin
 	o.batchHeaders = make([]byte, goDarwinTransmitBatch*goDarwinBatchHeader)
 	o.batchIovecs = make([]unix.Iovec, goDarwinTransmitBatch*goDarwinBatchIovecs)
 	o.batchMessages = make([]rawfile.MsgHdrX, goDarwinTransmitBatch)
@@ -143,24 +119,21 @@ func (o *goDarwinIO) start() error {
 	if err == nil && netif != 0 {
 		name, nameErr := nativeTun.interfaceName()
 		if nameErr != nil {
-			unix.Close(kqueueFd)
 			return E.Cause(nameErr, "go: utun name")
 		}
 		netInterface, lookupErr := net.InterfaceByName(name)
 		if lookupErr != nil {
-			unix.Close(kqueueFd)
 			return E.Cause(lookupErr, "go: utun interface")
 		}
 		o.netif = true
 		o.interfaceIndex = netInterface.Index
 		consumed, sampleErr := o.readInterfacePackets()
 		if sampleErr != nil {
-			unix.Close(kqueueFd)
 			return E.Cause(sampleErr, "go: utun statistics")
 		}
 		o.gateConsumedBase = consumed
 	}
-	return nil
+	return o.goPoller.open(o.tunFd)
 }
 
 // The NET_RT_IFLIST2 route sysctl takes the interface index as its last name component and
@@ -207,125 +180,27 @@ func (o *goDarwinIO) wait(timeout time.Duration, events []goSocketEvent) (bool, 
 			timeout = poll
 		}
 	}
-	var timeoutSpec *unix.Timespec
-	if timeout >= 0 {
-		spec := unix.NsecToTimespec(timeout.Nanoseconds())
-		timeoutSpec = &spec
-	}
-	var eventCount int
-	var err error
-	if timeout == 0 {
-		//nolint:staticcheck
-		count, _, errno := unix.RawSyscall6(unix.SYS_KEVENT, uintptr(o.kqueueFd), 0, 0, uintptr(unsafe.Pointer(&o.events[0])), uintptr(len(o.events)), uintptr(unsafe.Pointer(timeoutSpec)))
-		eventCount = int(count)
-		if errno != 0 {
-			err = errno
-		}
-	} else {
-		eventCount, err = unix.Kevent(o.kqueueFd, nil, o.events[:], timeoutSpec)
-	}
+	deviceReady, socketCount, err := o.goPoller.wait(timeout, events)
 	if o.gateBlocked.Load() {
 		o.gatePoll()
 	}
 	if err != nil {
-		if err == unix.EINTR {
-			return false, 0, nil
-		}
-		return false, 0, E.Cause(err, "go: kevent wait")
+		return false, 0, err
 	}
-	tunReadable := false
-	socketCount := 0
-	for index := 0; index < eventCount; index++ {
-		event := &o.events[index]
-		if event.Filter == unix.EVFILT_USER {
-			continue
-		}
-		if int(event.Ident) == o.tunFd {
-			if event.Filter == unix.EVFILT_WRITE {
-				o.transmitWritable.Store(true)
-				continue
-			}
-			if event.Flags&unix.EV_ERROR != 0 && event.Data != 0 {
-				return false, 0, unix.Errno(event.Data)
-			}
-			if event.Flags&unix.EV_EOF != 0 {
-				return false, 0, unix.ECONNRESET
-			}
-			tunReadable = true
-			continue
-		}
-		if int(event.Ident) >= len(o.socketTokens) || socketCount == len(events) {
-			continue
-		}
-		events[socketCount] = goSocketEvent{
-			token:    o.socketTokens[event.Ident],
-			readable: event.Filter == unix.EVFILT_READ,
-			writable: event.Filter == unix.EVFILT_WRITE,
-		}
-		socketCount++
+	if deviceReady&goInterestWrite != 0 {
+		o.transmitWritable.Store(true)
 	}
-	return tunReadable, socketCount, nil
-}
-
-func (o *goDarwinIO) registerSocket(socket *goSocket, token uint32, interest uint8) error {
-	if socket.fd >= len(o.socketTokens) {
-		grown := common.Max(common.Max(socket.fd+1, 2*len(o.socketTokens)), 64)
-		o.socketTokens = append(o.socketTokens, make([]uint32, grown-len(o.socketTokens))...)
-		o.socketInterests = append(o.socketInterests, make([]uint8, grown-len(o.socketInterests))...)
-	}
-	o.socketTokens[socket.fd] = token
-	o.socketInterests[socket.fd] = 0
-	return o.updateSocket(socket, interest)
-}
-
-func (o *goDarwinIO) updateSocket(socket *goSocket, interest uint8) error {
-	current := o.socketInterests[socket.fd]
-	if current == interest {
-		return nil
-	}
-	changes := o.changes[:0]
-	if current&goInterestRead != interest&goInterestRead {
-		changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_READ, Flags: goKqueueFlags(interest&goInterestRead != 0)})
-	}
-	if current&goInterestWrite != interest&goInterestWrite {
-		changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_WRITE, Flags: goKqueueFlags(interest&goInterestWrite != 0)})
-	}
-	o.socketInterests[socket.fd] = interest
-	_, err := unix.Kevent(o.kqueueFd, changes, nil, nil)
-	if err != nil {
-		return E.Cause(err, "go: update socket interest")
-	}
-	return nil
-}
-
-func goKqueueFlags(enable bool) uint16 {
-	if enable {
-		return unix.EV_ADD | unix.EV_ENABLE
-	}
-	return unix.EV_DELETE
-}
-
-func (o *goDarwinIO) unregisterSocket(socket *goSocket) {
-	o.updateSocket(socket, 0)
-	o.socketTokens[socket.fd] = 0
+	return deviceReady&goInterestRead != 0, socketCount, nil
 }
 
 func (o *goDarwinIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
-	if o.receiveBuffers == nil || o.readWaitOptions != options {
-		o.releaseReadBuffers()
-		if o.receiveBuffers == nil {
-			o.receiveBuffers = make([]*buf.Buffer, goReadBatch)
-		}
-		o.readWaitOptions = options
-	}
+	o.flush()
+	o.receiveSlots.configure(o.stack.profile.readBatch, o.stack.mtu+PacketOffset+options.FrontHeadroom+options.RearHeadroom)
 	// recvmsg_x walks every submitted msghdr slot, whether or not a packet is pending for it.
 	count := common.Min(o.receiveBatch, len(frames))
+	o.receiveSlots.wake(count)
 	for index := 0; index < count; index++ {
-		buffer := o.receiveBuffers[index]
-		if buffer == nil {
-			buffer = goNewBufferSize(options, o.stack.mtu+PacketOffset)
-			o.receiveBuffers[index] = buffer
-		}
+		buffer := o.receiveSlots.slot(index)
 		buffer.Reset()
 		buffer.Resize(options.FrontHeadroom, 0)
 		buffer.Reserve(options.RearHeadroom)
@@ -336,6 +211,10 @@ func (o *goDarwinIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		o.messageHeaders[index].Msg.Iov = &o.receiveIovecs[index]
 		o.messageHeaders[index].Msg.Iovlen = 1
 	}
+	defer func() {
+		common.ClearArray(o.receiveIovecs[:count])
+		common.ClearArray(o.messageHeaders[:count])
+	}()
 	received, errno := receiveMessageBatch(o.tunFd, o.messageHeaders[:count])
 	if errno != 0 {
 		if errno == unix.EWOULDBLOCK || errno == unix.EINTR {
@@ -346,15 +225,15 @@ func (o *goDarwinIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	if received >= count {
 		o.receiveBatch = common.Min(count*2, len(o.messageHeaders))
 	} else if received*2 < count {
-		o.receiveBatch = common.Max(count/2, goReceiveBatchMin)
+		o.receiveBatch = common.Max(count/2, o.stack.profile.receiveBatchMin)
 	}
 	frameCount := 0
 	for index := 0; index < received; index++ {
 		dataLen := int(o.messageHeaders[index].DataLen)
-		if dataLen <= PacketOffset || dataLen > o.receiveBuffers[index].FreeLen() || o.messageHeaders[index].Msg.Flags&unix.MSG_TRUNC != 0 {
+		buffer := o.receiveSlots.slot(index)
+		if dataLen <= PacketOffset || dataLen > buffer.FreeLen() || o.messageHeaders[index].Msg.Flags&unix.MSG_TRUNC != 0 {
 			continue
 		}
-		buffer := o.receiveBuffers[index]
 		buffer.Reset()
 		buffer.Resize(options.FrontHeadroom+PacketOffset, dataLen-PacketOffset)
 		frames[frameCount] = goFrame{buffer: buffer}
@@ -364,11 +243,8 @@ func (o *goDarwinIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 }
 
 func (o *goDarwinIO) releaseReadBuffers() {
-	common.ClearArray(o.receiveIovecs)
-	common.ClearArray(o.messageHeaders)
-	buf.ReleaseMulti(o.receiveBuffers)
-	common.ClearArray(o.receiveBuffers)
 	o.transmitAccess.Lock()
+	o.flushLocked()
 	common.ClearArray(o.transmitIovecs)
 	if o.batchCount == 0 {
 		common.ClearArray(o.batchIovecs)
@@ -376,6 +252,9 @@ func (o *goDarwinIO) releaseReadBuffers() {
 		o.batchSpill = nil
 	}
 	o.transmitAccess.Unlock()
+	common.ClearArray(o.receiveIovecs)
+	common.ClearArray(o.messageHeaders)
+	o.receiveSlots.sleep()
 }
 
 func receiveMessageBatch(fd int, headers []rawfile.MsgHdrX) (int, unix.Errno) {
@@ -385,7 +264,9 @@ func receiveMessageBatch(fd int, headers []rawfile.MsgHdrX) (int, unix.Errno) {
 }
 
 func (o *goDarwinIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
-	err := o.writePacket(frame)
+	o.transmitAccess.Lock()
+	err := o.writePacketLocked(frame)
+	o.transmitAccess.Unlock()
 	if err == errGoTransmitBlocked {
 		o.droppedEngineFrames.record(o.stack.logger, "engine frames")
 		return errGoFrameDropped
@@ -393,9 +274,21 @@ func (o *goDarwinIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	return err
 }
 
-func (o *goDarwinIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
+func (o *goDarwinIO) writePacket(packet []byte, meta ForwardFrameMeta) error {
+	frame := [1][]byte{packet}
+	return o.writeFrame(frame[:], meta)
+}
+
+func (o *goDarwinIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
+	return o.writePacket(packet, meta)
+}
+
+func (o *goDarwinIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoConn, segmentEnd uint64) error {
 	o.transmitAccess.Lock()
 	defer o.transmitAccess.Unlock()
+	if o.closing.Load() {
+		return os.ErrClosed
+	}
 	frameLength := 0
 	for _, segment := range frame {
 		frameLength += len(segment)
@@ -432,6 +325,7 @@ func (o *goDarwinIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
 			segment = headerCopy
 		}
 		if len(iovecs) == cap(iovecs) {
+			common.ClearArray(iovecs)
 			return o.writeUnbatchedLocked(frame)
 		}
 		iovecs = append(iovecs, rawfile.IovecFromBytes(segment))
@@ -450,6 +344,10 @@ func (o *goDarwinIO) writeUnbatchedLocked(frame [][]byte) error {
 		return errGoTransmitBlocked
 	}
 	return o.writePacketLocked(frame)
+}
+
+func (o *goDarwinIO) transmitBacklogBelowBatch(conn *GoConn) bool {
+	return true
 }
 
 func (o *goDarwinIO) flush() {
@@ -504,16 +402,23 @@ func (o *goDarwinIO) gateRoom(pending int) int {
 // consumed every frame handed to it: the ones before the failure were delivered, the failing one
 // is charged to the kernel (an ENOSPC leaks it), the rest are dropped and left to retransmission.
 func (o *goDarwinIO) flushLocked() {
+	if o.closing.Load() {
+		return
+	}
 	pending := o.batchCount - o.batchStart
 	if pending == 0 {
 		o.gateReleaseLocked()
 		return
 	}
 	room := o.gateRoom(pending)
+	sentFrom := o.batchStart
 	for room > 0 {
 		messages := o.batchMessages[o.batchStart : o.batchStart+room]
 		n, errno := rawfile.NonBlockingSendMMsg(o.tunFd, messages)
 		if errno == unix.EINTR {
+			if o.closing.Load() {
+				return
+			}
 			continue
 		}
 		if errno == unix.ENOBUFS || errno == unix.EAGAIN {
@@ -529,6 +434,7 @@ func (o *goDarwinIO) flushLocked() {
 		o.gateSubmitted += int64(n)
 		room -= n
 	}
+	common.ClearArray(o.batchIovecs[sentFrom*goDarwinBatchIovecs : o.batchStart*goDarwinBatchIovecs])
 	if o.batchStart == o.batchCount {
 		o.batchStart = 0
 		o.batchCount = 0
@@ -621,6 +527,7 @@ func (o *goDarwinIO) spillHeld() {
 			length += copy(spill[length:], bytesFromIovec(iovec))
 		}
 		iovecs[1] = rawfile.IovecFromBytes(spill[:length])
+		common.ClearArray(iovecs[2:])
 		message.Msg.Iovlen = 2
 		o.batchSpilled[slot] = true
 	}
@@ -638,7 +545,7 @@ func (o *goDarwinIO) compactBatch() {
 		sourceIovecs := unsafe.Slice(source.Msg.Iov, int(source.Msg.Iovlen))
 		targetIovecs := o.batchIovecs[target*goDarwinBatchIovecs : target*goDarwinBatchIovecs+len(sourceIovecs)]
 		copy(targetIovecs, sourceIovecs)
-		for index := 0; index < len(targetIovecs); index++ {
+		for index := range targetIovecs {
 			base := uintptr(unsafe.Pointer(targetIovecs[index].Base))
 			headerStart := uintptr(unsafe.Pointer(&o.batchHeaders[slot*goDarwinBatchHeader]))
 			if base >= headerStart && base < headerStart+goDarwinBatchHeader {
@@ -659,17 +566,15 @@ func (o *goDarwinIO) compactBatch() {
 		o.batchMessages[target].Msg.Iovlen = int32(len(targetIovecs))
 		o.batchSpilled[target] = o.batchSpilled[slot]
 	}
+	common.ClearArray(o.batchIovecs[(o.batchCount-o.batchStart)*goDarwinBatchIovecs : o.batchCount*goDarwinBatchIovecs])
 	o.batchCount -= o.batchStart
 	o.batchStart = 0
 }
 
-func (o *goDarwinIO) writePacket(frame [][]byte) error {
-	o.transmitAccess.Lock()
-	defer o.transmitAccess.Unlock()
-	return o.writePacketLocked(frame)
-}
-
 func (o *goDarwinIO) writePacketLocked(frame [][]byte) error {
+	if o.closing.Load() {
+		return os.ErrClosed
+	}
 	defer func() { common.ClearArray(o.transmitIovecs) }()
 	if o.gateRoom(1) == 0 {
 		o.gateBlockLocked()
@@ -724,30 +629,48 @@ func (o *goDarwinIO) transmitChecksumOffload() bool {
 	return false
 }
 
+func (o *goDarwinIO) mtu() int {
+	return o.stack.mtu
+}
+
+func (o *goDarwinIO) supportsSockets() bool {
+	return true
+}
+
 func (o *goDarwinIO) transmitSegmentOffload() bool {
 	return false
 }
 
-func (o *goDarwinIO) armTransmitWritable() (bool, error) {
+func (o *goDarwinIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error) {
+	if o.closing.Load() {
+		return nil, os.ErrClosed
+	}
 	if o.gateBlocked.Load() {
-		return true, nil
+		return &o.blocked, nil
 	}
-	_, err := unix.Kevent(o.kqueueFd, o.transmitWritableEvent[:], nil, nil)
+	err := o.goPoller.armDeviceWritable()
 	if err != nil {
-		return false, E.Cause(err, "go: arm EVFILT_WRITE")
+		return nil, err
 	}
-	return true, nil
+	return &o.blocked, nil
 }
 
-func (o *goDarwinIO) takeTransmitWritable() bool {
-	return o.transmitWritable.Swap(false)
-}
-
-func (o *goDarwinIO) wake() {
-	_, _ = unix.Kevent(o.kqueueFd, o.wakeEvent[:], nil, nil)
+func (o *goDarwinIO) takeTransmitWritable(writable []*goBlockedWriters) []*goBlockedWriters {
+	if !o.transmitWritable.Swap(false) {
+		return writable
+	}
+	return append(writable, &o.blocked)
 }
 
 func (o *goDarwinIO) close() error {
 	o.closing.Store(true)
-	return unix.Close(o.kqueueFd)
+	o.transmitAccess.Lock()
+	defer o.transmitAccess.Unlock()
+	common.ClearArray(o.batchIovecs)
+	common.ClearArray(o.batchMessages)
+	o.batchSpill = nil
+	o.batchCount = 0
+	o.batchStart = 0
+	o.receiveSlots.release()
+	return o.goPoller.close()
 }

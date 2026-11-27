@@ -80,8 +80,8 @@ func goSocketWouldBlock(errno syscall.Errno) bool {
 	return errno == unix.EAGAIN || errno == unix.EWOULDBLOCK || errno == unix.EINTR
 }
 
-func goFatalReadError(err error) bool {
-	return E.IsMulti(err, unix.EBADF, unix.ENODEV, unix.ENXIO)
+func goSocketDropped(errno syscall.Errno) bool {
+	return errno == unix.EMSGSIZE || errno == unix.EAFNOSUPPORT || errno == unix.ENOBUFS || errno == unix.ENOMEM
 }
 
 func (s *goSocket) readVector(iovecs []unix.Iovec) (int, syscall.Errno) {

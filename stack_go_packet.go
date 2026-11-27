@@ -22,6 +22,7 @@ const (
 
 type ForwardFrameMeta struct {
 	needsChecksum  bool
+	dataValid      bool
 	checksumStart  uint16
 	checksumOffset uint16
 	gsoType        uint8
@@ -51,6 +52,15 @@ func (p *forwardPacket) flowKey() flowKey {
 	return flowKey{protocol: p.protocol, source: p.source, destination: p.destination}
 }
 
+func (p *forwardPacket) addressSlices() ([]byte, []byte) {
+	if p.ipVersion == 4 {
+		ipHdr := header.IPv4(p.network)
+		return ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice()
+	}
+	ipHdr := header.IPv6(p.network)
+	return ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice()
+}
+
 func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 	switch header.IPVersion(packet) {
 	case header.IPv4Version:
@@ -66,8 +76,8 @@ func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 			destination: netip.AddrPortFrom(ipHdr.DestinationAddr(), 0),
 		}
 		if ipHdr.More() || ipHdr.FragmentOffset() != 0 {
-			parsed.fragment = true
-			return parsed, true
+			valid := parsed.parseFragment(int(ipHdr.FragmentOffset()), ipHdr.Payload())
+			return parsed, valid
 		}
 		parsed.parseTransport(ipHdr.Payload())
 		return parsed, true
@@ -88,14 +98,28 @@ func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 		case header.IPv6HopByHopOptionsExtHdrIdentifier, header.IPv6RoutingExtHdrIdentifier, header.IPv6DestinationOptionsExtHdrIdentifier:
 			return forwardPacket{}, false
 		case header.IPv6FragmentExtHdrIdentifier:
-			parsed.fragment = true
-			return parsed, true
+			fragmentHeader := header.IPv6Fragment(ipHdr.Payload())
+			if !fragmentHeader.IsValid() {
+				return forwardPacket{}, false
+			}
+			parsed.protocol = fragmentHeader.NextHeader()
+			valid := parsed.parseFragment(int(fragmentHeader.FragmentOffset())*8, fragmentHeader.Payload())
+			return parsed, valid
 		}
 		parsed.parseTransport(ipHdr.Payload())
 		return parsed, true
 	default:
 		return forwardPacket{}, false
 	}
+}
+
+func (p *forwardPacket) parseFragment(offset int, payload []byte) bool {
+	p.fragment = true
+	if offset != 0 {
+		return true
+	}
+	p.parseTransport(payload)
+	return p.hasFlow || p.protocol != uint8(header.TCPProtocolNumber) && p.protocol != uint8(header.UDPProtocolNumber)
 }
 
 func (p *forwardPacket) parseTransport(payload []byte) {

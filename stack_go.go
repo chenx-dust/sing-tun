@@ -24,27 +24,35 @@ const (
 // TUN device with its own event loop (one per queue) and terminates TCP itself;
 // UDP datagrams and ICMP echo are handed to the Handler like the other stacks.
 type Go struct {
-	ctx                  context.Context
-	tun                  Tun
-	mtu                  int
-	handler              Handler
-	logger               logger.Logger
-	inet4Address         netip.Addr
-	inet6Address         netip.Addr
-	broadcastAddr        netip.Addr
-	inet4LoopbackAddress []netip.Addr
-	inet6LoopbackAddress []netip.Addr
-	icmpMapping          *DirectRouteMapping
-	icmpSlots            chan struct{}
-	memoryPressure       func() MemoryPressure
-	udpIdentification    atomic.Uint32
-	directory            goFlowDirectory
-	access               sync.Mutex
-	engines              []*goEngine
-	closed               atomic.Bool
+	ctx                    context.Context
+	tun                    Tun
+	mtu                    int
+	handler                Handler
+	logger                 logger.Logger
+	inet4Address           netip.Addr
+	inet6Address           netip.Addr
+	broadcastAddr          netip.Addr
+	inet4LoopbackAddress   []netip.Addr
+	inet6LoopbackAddress   []netip.Addr
+	icmpMapping            *DirectRouteMapping
+	icmpSlots              chan struct{}
+	memoryPressure         func() MemoryPressure
+	fragmentIdentification atomic.Uint32
+	directory              goFlowDirectory
+	congestion             *goCongestionOps
+	queueFactory           func(stack *Go) ([]goPlatformIO, error)
+	access                 sync.Mutex
+	engines                []*goEngine
+	closed                 atomic.Bool
+	validateChecksum       bool
+	profile                goProfile
 }
 
 func NewGo(options StackOptions) (Stack, error) {
+	congestion, err := goLookupCongestionControl(options.TCPCongestionControl)
+	if err != nil {
+		return nil, err
+	}
 	if options.Context == nil {
 		options.Context = context.Background()
 	}
@@ -53,6 +61,8 @@ func NewGo(options StackOptions) (Stack, error) {
 		icmpTimeout = time.Minute
 	}
 	stack := &Go{
+		congestion:           congestion,
+		queueFactory:         newGoPlatformQueues,
 		ctx:                  options.Context,
 		tun:                  options.Tun,
 		mtu:                  int(options.TunOptions.MTU),
@@ -64,6 +74,18 @@ func NewGo(options StackOptions) (Stack, error) {
 		icmpMapping:          NewDirectRouteMapping(icmpTimeout),
 		icmpSlots:            make(chan struct{}, 16),
 		memoryPressure:       options.MemoryPressure,
+		directory: goFlowDirectory{
+			flows: make(map[flowKey]*GoConn),
+		},
+	}
+	bufferProfile := options.BufferProfile
+	if bufferProfile == BufferProfileDefault {
+		bufferProfile = goDefaultBufferProfile
+	}
+	if bufferProfile == BufferProfileCompact {
+		stack.profile = goCompactProfile
+	} else {
+		stack.profile = goFullProfile
 	}
 	if len(options.TunOptions.Inet4Address) > 0 {
 		stack.inet4Address = options.TunOptions.Inet4Address[0].Addr()
@@ -83,7 +105,7 @@ func (s *Go) Start() error {
 	if s.closed.Load() {
 		return E.New("stack is closed")
 	}
-	queues, err := newGoPlatformQueues(s)
+	queues, err := s.queueFactory(s)
 	if err != nil {
 		return err
 	}
@@ -98,7 +120,7 @@ func (s *Go) Start() error {
 		}
 		return E.Errors(err, goCloseQueues(queues[:index]))
 	}
-	if len(queues) > 1 {
+	if s.directory.flows == nil {
 		s.directory.flows = make(map[flowKey]*GoConn)
 	}
 	s.engines = make([]*goEngine, len(queues))
@@ -119,8 +141,8 @@ func goCloseQueues(queues []goPlatformIO) error {
 	return err
 }
 
-// goFlowDirectory maps TCP flows to the engine that owns them when the TUN is
-// multi-queue, so a segment read by another queue can be handed over.
+// goFlowDirectory tracks TCP flows across engines; for multi-queue TUNs it lets
+// a segment read by another queue be handed over to the owning engine.
 type goFlowDirectory struct {
 	access sync.RWMutex
 	flows  map[flowKey]*GoConn
@@ -131,6 +153,9 @@ func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) {
 		return
 	}
 	d.access.Lock()
+	if len(conn.engine.stack.engines) > 1 {
+		conn.engine.flows[key] = conn
+	}
 	d.flows[key] = conn
 	d.access.Unlock()
 }
@@ -140,6 +165,9 @@ func (d *goFlowDirectory) remove(key flowKey, conn *GoConn) {
 		return
 	}
 	d.access.Lock()
+	if len(conn.engine.stack.engines) > 1 && conn.engine.flows[key] == conn {
+		delete(conn.engine.flows, key)
+	}
 	if d.flows[key] == conn {
 		delete(d.flows, key)
 	}

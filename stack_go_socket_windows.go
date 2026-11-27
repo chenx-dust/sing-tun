@@ -18,6 +18,24 @@ const (
 
 type goIOVector = windows.WSABuf
 
+var (
+	modws2_32   = windows.NewLazySystemDLL("ws2_32.dll")
+	procWSARecv = modws2_32.NewProc("WSARecv")
+	procWSASend = modws2_32.NewProc("WSASend")
+)
+
+const goSocketError = uintptr(^uint32(0))
+
+func goSocketErrno(r1 uintptr, errno syscall.Errno) syscall.Errno {
+	if r1 != goSocketError {
+		return 0
+	}
+	if errno == 0 {
+		return syscall.EINVAL
+	}
+	return errno
+}
+
 type goSocket struct {
 	handle windows.Handle
 	entry  *goAFDEntry
@@ -85,23 +103,43 @@ func goSocketWouldBlock(errno syscall.Errno) bool {
 	return errno == windows.WSAEWOULDBLOCK || errno == windows.WSAEINTR
 }
 
+func goSocketDropped(errno syscall.Errno) bool {
+	return errno == windows.WSAEMSGSIZE || errno == windows.WSAEAFNOSUPPORT || errno == windows.WSAENOBUFS
+}
+
 func (s *goSocket) readVector(iovecs []goIOVector) (int, syscall.Errno) {
 	var (
 		received uint32
 		flags    uint32
 	)
-	err := windows.WSARecv(s.handle, &iovecs[0], uint32(len(iovecs)), &received, &flags, nil, nil)
-	if err != nil {
-		return 0, err.(syscall.Errno)
+	r1, _, e1 := syscall.SyscallN(procWSARecv.Addr(), uintptr(s.handle), uintptr(unsafe.Pointer(&iovecs[0])), uintptr(len(iovecs)), uintptr(unsafe.Pointer(&received)), uintptr(unsafe.Pointer(&flags)), 0, 0)
+	errno := goSocketErrno(r1, e1)
+	if errno != 0 {
+		return 0, errno
 	}
 	return int(received), 0
 }
 
 func (s *goSocket) writeVector(iovecs []goIOVector) (int, syscall.Errno) {
 	var sent uint32
-	err := windows.WSASend(s.handle, &iovecs[0], uint32(len(iovecs)), &sent, 0, nil, nil)
-	if err != nil {
-		return 0, err.(syscall.Errno)
+	r1, _, e1 := syscall.SyscallN(procWSASend.Addr(), uintptr(s.handle), uintptr(unsafe.Pointer(&iovecs[0])), uintptr(len(iovecs)), uintptr(unsafe.Pointer(&sent)), 0, 0, 0)
+	errno := goSocketErrno(r1, e1)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(sent), 0
+}
+
+func (s *goSocket) write(data []byte) (int, syscall.Errno) {
+	vector := windows.WSABuf{Len: uint32(len(data))}
+	if len(data) > 0 {
+		vector.Buf = &data[0]
+	}
+	var sent uint32
+	r1, _, e1 := syscall.SyscallN(procWSASend.Addr(), uintptr(s.handle), uintptr(unsafe.Pointer(&vector)), 1, uintptr(unsafe.Pointer(&sent)), 0, 0, 0)
+	errno := goSocketErrno(r1, e1)
+	if errno != 0 {
+		return 0, errno
 	}
 	return int(sent), 0
 }

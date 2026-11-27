@@ -22,6 +22,14 @@ type Stack interface {
 	Close() error
 }
 
+type BufferProfile uint8
+
+const (
+	BufferProfileDefault BufferProfile = iota
+	BufferProfileCompact
+	BufferProfileFull
+)
+
 type StackOptions struct {
 	Context                context.Context
 	Tun                    Tun
@@ -38,6 +46,7 @@ type StackOptions struct {
 	EnforceBindInterface   bool
 	// MemoryPressure lets the go stack shrink its buffer pools; optional.
 	MemoryPressure func() MemoryPressure
+	BufferProfile  BufferProfile
 }
 
 func NewStack(

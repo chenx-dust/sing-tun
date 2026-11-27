@@ -4,20 +4,20 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/metacubex/sing-tun/internal/gtcpip/header"
 	"github.com/metacubex/sing/common"
-	"github.com/metacubex/sing/common/buf"
 	E "github.com/metacubex/sing/common/exceptions"
 	N "github.com/metacubex/sing/common/network"
 
 	"golang.org/x/sys/unix"
 )
 
-const goEngineInlineTransmit = false
+const goEngineTransmits = false
 
 var goEmptyVirtioHeader [virtioNetHdrLen]byte
 
@@ -32,15 +32,13 @@ type goLinuxDevice struct {
 }
 
 type goLinuxIO struct {
-	device          *goLinuxDevice
-	tun             *NativeTun
-	tunFd           int
-	ownsFd          bool
-	epollFd         int
-	eventFd         int
-	receiveBuffers  []*buf.Buffer
-	readWaitOptions N.ReadWaitOptions
-	events          [goSocketEventBatch + 2]unix.EpollEvent
+	device *goLinuxDevice
+	tun    *NativeTun
+	tunFd  int
+	ownsFd bool
+	goPoller
+	fdAccess     sync.RWMutex
+	receiveSlots goReadSlots
 }
 
 func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
@@ -94,33 +92,11 @@ func (o *goLinuxIO) start() error {
 		o.tunFd = queueFd
 		o.ownsFd = true
 	}
-	err := o.startPoller()
+	err := o.goPoller.open(o.tunFd)
 	if err != nil && o.ownsFd {
 		err = E.Errors(err, unix.Close(o.tunFd))
 	}
 	return err
-}
-
-func (o *goLinuxIO) startPoller() error {
-	epollFd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		return E.Cause(err, "go: create epoll")
-	}
-	eventFd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
-	if err != nil {
-		unix.Close(epollFd)
-		return E.Cause(err, "go: create eventfd")
-	}
-	err = unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun})
-	if err == nil {
-		err = unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, eventFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataWake})
-	}
-	if err != nil {
-		return E.Errors(E.Cause(err, "go: register epoll events"), unix.Close(epollFd), unix.Close(eventFd))
-	}
-	o.epollFd = epollFd
-	o.eventFd = eventFd
-	return nil
 }
 
 func (o *goLinuxIO) probeTransmitOffload() error {
@@ -167,123 +143,20 @@ func (o *goLinuxIO) probeTransmitOffload() error {
 	return nil
 }
 
-const (
-	goEpollDataTun  int32 = -1
-	goEpollDataWake int32 = -2
-)
-
 func (o *goLinuxIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
-	milliseconds := -1
-	if timeout >= 0 {
-		milliseconds = int((timeout + time.Millisecond - 1) / time.Millisecond)
-	}
-	var eventCount int
-	var err error
-	if timeout == 0 {
-		//nolint:staticcheck
-		count, _, errno := unix.RawSyscall6(unix.SYS_EPOLL_PWAIT, uintptr(o.epollFd), uintptr(unsafe.Pointer(&o.events[0])), uintptr(len(o.events)), 0, 0, 0)
-		eventCount = int(count)
-		if errno != 0 {
-			err = errno
-		}
-	} else {
-		eventCount, err = unix.EpollWait(o.epollFd, o.events[:], milliseconds)
-	}
-	if err != nil {
-		if err == unix.EINTR {
-			return false, 0, nil
-		}
-		return false, 0, E.Cause(err, "go: epoll wait")
-	}
-	tunReadable := false
-	socketCount := 0
-	for index := 0; index < eventCount; index++ {
-		event := &o.events[index]
-		switch event.Fd {
-		case goEpollDataWake:
-			var value [8]byte
-			_, _ = unix.Read(o.eventFd, value[:])
-		case goEpollDataTun:
-			if event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
-				return false, 0, unix.ECONNRESET
-			}
-			tunReadable = true
-		default:
-			if socketCount == len(events) {
-				continue
-			}
-			events[socketCount] = goSocketEvent{
-				token:    uint32(event.Fd),
-				readable: event.Events&(unix.EPOLLIN|unix.EPOLLERR|unix.EPOLLHUP|unix.EPOLLRDHUP) != 0,
-				writable: event.Events&unix.EPOLLOUT != 0,
-			}
-			socketCount++
-		}
-	}
-	return tunReadable, socketCount, nil
-}
-
-func (o *goLinuxIO) registerSocket(socket *goSocket, token uint32, interest uint8) error {
-	socket.token = token
-	err := unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, socket.fd, &unix.EpollEvent{Events: goEpollEvents(interest), Fd: int32(token)})
-	if err != nil {
-		return E.Cause(err, "go: register socket")
-	}
-	socket.registered = true
-	return nil
-}
-
-func (o *goLinuxIO) updateSocket(socket *goSocket, interest uint8) error {
-	operation := unix.EPOLL_CTL_MOD
-	if interest == 0 {
-		operation = unix.EPOLL_CTL_DEL
-	} else if !socket.registered {
-		operation = unix.EPOLL_CTL_ADD
-	}
-	err := unix.EpollCtl(o.epollFd, operation, socket.fd, &unix.EpollEvent{Events: goEpollEvents(interest), Fd: int32(socket.token)})
-	if err != nil {
-		return E.Cause(err, "go: update socket interest")
-	}
-	socket.registered = interest != 0
-	return nil
-}
-
-func (o *goLinuxIO) unregisterSocket(socket *goSocket) {
-	if !socket.registered {
-		return
-	}
-	unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, socket.fd, nil)
-	socket.registered = false
-}
-
-func goEpollEvents(interest uint8) uint32 {
-	var events uint32
-	if interest&goInterestRead != 0 {
-		events |= unix.EPOLLIN | unix.EPOLLRDHUP
-	}
-	if interest&goInterestWrite != 0 {
-		events |= unix.EPOLLOUT
-	}
-	return events
+	deviceReady, socketCount, err := o.goPoller.wait(timeout, events)
+	return deviceReady&goInterestRead != 0, socketCount, err
 }
 
 func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
-	if o.receiveBuffers == nil || o.readWaitOptions != options {
-		o.releaseReadBuffers()
-		if o.receiveBuffers == nil {
-			o.receiveBuffers = make([]*buf.Buffer, goPacketBatchSize)
-		}
-		o.readWaitOptions = options
-	}
+	// Linux hands pre-segmentation TSO aggregates to the TUN fd even with IFF_VNET_HDR off
+	// (observed on 6.x kernels).
+	o.receiveSlots.configure(goPacketBatchSize, virtioNetHdrLen+gsoMaxSize+options.FrontHeadroom+options.RearHeadroom)
+	limit := common.Min(len(frames), goPacketBatchSize)
+	o.receiveSlots.wake(limit)
 	count := 0
-	for count < common.Min(len(frames), len(o.receiveBuffers)) {
-		buffer := o.receiveBuffers[count]
-		if buffer == nil {
-			// Linux hands pre-segmentation TSO aggregates to the TUN fd even with IFF_VNET_HDR off
-			// (observed on 6.x kernels).
-			buffer = goNewBufferSize(options, virtioNetHdrLen+gsoMaxSize)
-			o.receiveBuffers[count] = buffer
-		}
+	for count < limit {
+		buffer := o.receiveSlots.slot(count)
 		buffer.Reset()
 		buffer.Resize(options.FrontHeadroom, 0)
 		buffer.Reserve(options.RearHeadroom)
@@ -323,22 +196,7 @@ func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int,
 		if parseErr != nil {
 			continue
 		}
-		var meta ForwardFrameMeta
-		switch virtioOptions.GSOType {
-		case GSONone:
-		case GSOTCPv4:
-			meta.gsoType = unix.VIRTIO_NET_HDR_GSO_TCPV4
-			meta.gsoSize = virtioOptions.GSOSize
-		case GSOTCPv6:
-			meta.gsoType = unix.VIRTIO_NET_HDR_GSO_TCPV6
-			meta.gsoSize = virtioOptions.GSOSize
-		case GSOUDPL4:
-			meta.gsoType = goUDPGSOType
-			meta.gsoSize = virtioOptions.GSOSize
-		}
-		meta.needsChecksum = virtioOptions.NeedsCsum
-		meta.checksumStart = virtioOptions.CsumStart
-		meta.checksumOffset = virtioOptions.CsumOffset
+		meta := goFrameMeta(virtioOptions)
 		buffer.Resize(options.FrontHeadroom+len(packet)-len(payload), len(payload))
 		options.PostReturn(buffer)
 		frames[count] = goFrame{buffer: buffer, meta: meta}
@@ -348,8 +206,7 @@ func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int,
 }
 
 func (o *goLinuxIO) releaseReadBuffers() {
-	buf.ReleaseMulti(o.receiveBuffers)
-	common.ClearArray(o.receiveBuffers)
+	o.receiveSlots.sleep()
 }
 
 func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
@@ -362,16 +219,28 @@ func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
-		case unix.EAGAIN:
+		case unix.EAGAIN, unix.ENOBUFS, unix.ENOMEM:
 			o.device.droppedEngineFrames.record(o.device.stack.logger, "engine frames")
 			return errGoFrameDropped
 		default:
+			if errno == unix.EBADF && o.device.closing.Load() {
+				return os.ErrClosed
+			}
 			return E.Cause(errno, "go: write tun")
 		}
 	}
 }
 
-func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
+func (o *goLinuxIO) writePacket(packet []byte, meta ForwardFrameMeta) error {
+	frame := [1][]byte{packet}
+	return o.writeFrame(frame[:], meta)
+}
+
+func (o *goLinuxIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
+	return o.writePacket(packet, meta)
+}
+
+func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoConn, segmentEnd uint64) error {
 	delay := goTransmitBackoffMin
 	waited := time.Duration(0)
 	for {
@@ -383,6 +252,12 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
+		case unix.ENOBUFS, unix.ENOMEM:
+			// Before Linux 6.6, tun_alloc_skb places the whole frame in the skb head unless the
+			// virtio header carries a header length, so a large frame needs a high-order
+			// allocation, which fails with ENOBUFS under memory fragmentation.
+			o.device.droppedDataFrames.record(o.device.stack.logger, "data frames")
+			return errGoFrameDropped
 		case unix.EAGAIN:
 			// tun chardev writes complete into netif_rx, which drops on backlog overflow
 			// instead of reporting EAGAIN, and tun_chr_poll reports the fd always writable.
@@ -400,35 +275,47 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
 			waited += delay
 			delay = common.Min(2*delay, goTransmitBackoffMax)
 		default:
-			return E.Cause(errno, "go: write tun")
+			if errno == unix.EBADF && o.device.closing.Load() {
+				return os.ErrClosed
+			}
+			return errno
 		}
 	}
 }
 
 func (o *goLinuxIO) transmitFrame(frame [][]byte, meta ForwardFrameMeta) unix.Errno {
+	o.fdAccess.RLock()
+	defer o.fdAccess.RUnlock()
+	if o.device.closing.Load() {
+		return unix.EBADF
+	}
 	var headerStorage [virtioNetHdrLen]byte
 	var iovecStorage [goPacketBatchSize + 2]unix.Iovec
-	iovecs := iovecStorage[:0]
+	iovecs := iovecStorage[:]
+	iovecCapacity := len(frame)
+	if o.device.vnetHeader {
+		iovecCapacity++
+	}
+	if iovecCapacity > len(iovecs) {
+		iovecs = make([]unix.Iovec, iovecCapacity)
+	}
+	iovecCount := 0
 	if o.device.vnetHeader {
 		prefix := goEmptyVirtioHeader[:]
 		if meta != (ForwardFrameMeta{}) {
-			virtioHeader := virtioNetHdr{gsoType: meta.gsoType, gsoSize: meta.gsoSize}
+			virtioHeader := virtioNetHdr{gsoType: meta.gsoType, gsoSize: meta.gsoSize, hdrLen: meta.segmentHeaderLength(frame[0])}
 			if meta.needsChecksum {
 				virtioHeader.flags = unix.VIRTIO_NET_HDR_F_NEEDS_CSUM
 				virtioHeader.csumStart = meta.checksumStart
 				virtioHeader.csumOffset = meta.checksumOffset
-			}
-			if meta.gsoType == goUDPGSOType {
-				virtioHeader.hdrLen = meta.checksumStart + header.UDPMinimumSize
-			} else if meta.gsoType != unix.VIRTIO_NET_HDR_GSO_NONE {
-				virtioHeader.hdrLen = meta.checksumStart + uint16(header.TCP(frame[0][meta.checksumStart:]).DataOffset())
 			}
 			common.Must(virtioHeader.encode(headerStorage[:]))
 			prefix = headerStorage[:]
 		}
 		vector := unix.Iovec{Base: &prefix[0]}
 		vector.SetLen(len(prefix))
-		iovecs = append(iovecs, vector)
+		iovecs[iovecCount] = vector
+		iovecCount++
 	}
 	for _, segment := range frame {
 		if len(segment) == 0 {
@@ -436,11 +323,24 @@ func (o *goLinuxIO) transmitFrame(frame [][]byte, meta ForwardFrameMeta) unix.Er
 		}
 		vector := unix.Iovec{Base: &segment[0]}
 		vector.SetLen(len(segment))
-		iovecs = append(iovecs, vector)
+		iovecs[iovecCount] = vector
+		iovecCount++
 	}
 	//nolint:staticcheck
-	_, _, errno := unix.RawSyscall(unix.SYS_WRITEV, uintptr(o.tunFd), uintptr(unsafe.Pointer(&iovecs[0])), uintptr(len(iovecs)))
+	_, _, errno := unix.RawSyscall(unix.SYS_WRITEV, uintptr(o.tunFd), uintptr(unsafe.Pointer(&iovecs[0])), uintptr(iovecCount))
 	return errno
+}
+
+func (o *goLinuxIO) transmitBacklogBelowBatch(conn *GoConn) bool {
+	return true
+}
+
+func (o *goLinuxIO) mtu() int {
+	return o.device.stack.mtu
+}
+
+func (o *goLinuxIO) supportsSockets() bool {
+	return true
 }
 
 func (o *goLinuxIO) transmitPrefix() int {
@@ -458,23 +358,20 @@ func (o *goLinuxIO) transmitSegmentOffload() bool {
 	return o.device.transmitOffload.Load()
 }
 
-func (o *goLinuxIO) armTransmitWritable() (bool, error) {
-	return false, nil
+func (o *goLinuxIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error) {
+	return nil, nil
 }
 
-func (o *goLinuxIO) takeTransmitWritable() bool {
-	return false
-}
-
-func (o *goLinuxIO) wake() {
-	var value [8]byte
-	common.NativeEndian.PutUint64(value[:], 1)
-	_, _ = unix.Write(o.eventFd, value[:])
+func (o *goLinuxIO) takeTransmitWritable(writable []*goBlockedWriters) []*goBlockedWriters {
+	return writable
 }
 
 func (o *goLinuxIO) close() error {
 	o.device.closing.Store(true)
-	err := E.Errors(unix.Close(o.epollFd), unix.Close(o.eventFd))
+	o.fdAccess.Lock()
+	defer o.fdAccess.Unlock()
+	o.receiveSlots.release()
+	err := o.goPoller.close()
 	if o.ownsFd {
 		err = E.Errors(err, unix.Close(o.tunFd))
 	}

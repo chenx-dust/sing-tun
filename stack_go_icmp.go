@@ -67,13 +67,16 @@ func (s *Go) forwardICMP(platformIO goPlatformIO, packet []byte, session DirectR
 	if errors.Is(err, ErrReset) {
 		reply, ok := BuildUnreachable(packet, session.Destination, 0)
 		if ok {
-			err = platformIO.writeFrame([][]byte{reply}, ForwardFrameMeta{})
+			err = platformIO.writePacket(reply, ForwardFrameMeta{})
 			if err != nil {
 				s.logger.Trace(E.Cause(err, "go: write unreachable"))
 			}
 		}
 		return
 	} else if errors.Is(err, ErrDrop) {
+		return
+	} else if err != nil {
+		s.logger.Trace(E.Cause(err, "go: prepare ICMP"))
 		return
 	}
 	if action != nil {
@@ -105,7 +108,7 @@ func goAnswerEcho(platformIO goPlatformIO, packet []byte, stackLogger logger.Log
 	default:
 		return
 	}
-	err := platformIO.writeFrame([][]byte{packet}, ForwardFrameMeta{})
+	err := platformIO.writeDatagram(packet, ForwardFrameMeta{})
 	if err != nil {
 		stackLogger.Trace(E.Cause(err, "go: write echo reply"))
 	}
@@ -116,5 +119,5 @@ type goICMPWriter struct {
 }
 
 func (w *goICMPWriter) WritePacket(packet []byte) error {
-	return goIgnoreDropped(w.platformIO.writeFrame([][]byte{packet}, ForwardFrameMeta{}))
+	return goIgnoreDropped(w.platformIO.writeDatagram(packet, ForwardFrameMeta{}))
 }

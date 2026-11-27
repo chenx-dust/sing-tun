@@ -8,14 +8,10 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 )
 
-const goEngineInlineTransmit = false
+const goEngineTransmits = false
 
 func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
 	return nil, E.New("go: unsupported platform")
-}
-
-func goFatalReadError(err error) bool {
-	return true
 }
 
 const goSpliceDuplicatesSocket = false
@@ -39,6 +35,10 @@ func (s *goSocket) writeVector(iovecs []goIOVector) (int, syscall.Errno) {
 	return 0, syscall.ENOSYS
 }
 
+func (s *goSocket) write(data []byte) (int, syscall.Errno) {
+	return 0, syscall.ENOSYS
+}
+
 func (s *goSocket) shutdownWrite() {
 }
 
@@ -48,4 +48,8 @@ func goIovecsFromSegments(iovecs []goIOVector, segments [][]byte) []goIOVector {
 
 func goSocketWouldBlock(errno syscall.Errno) bool {
 	return errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.EINTR
+}
+
+func goSocketDropped(errno syscall.Errno) bool {
+	return errno == syscall.EMSGSIZE || errno == syscall.EAFNOSUPPORT || errno == syscall.ENOBUFS
 }

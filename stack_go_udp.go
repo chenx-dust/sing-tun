@@ -6,6 +6,7 @@ import (
 
 	"github.com/metacubex/sing-tun/internal/gtcpip/checksum"
 	"github.com/metacubex/sing-tun/internal/gtcpip/header"
+	"github.com/metacubex/sing/common"
 	"github.com/metacubex/sing/common/buf"
 	E "github.com/metacubex/sing/common/exceptions"
 	M "github.com/metacubex/sing/common/metadata"
@@ -13,9 +14,10 @@ import (
 )
 
 const (
-	goPacketBatchSize   = 32
 	goUDPGSOType        = 5
 	goUDPChecksumOffset = 6
+	// UDP_MAX_SEGMENTS in include/linux/udp.h bounds the segments of one USO packet.
+	goGSOMaxSegments = 128
 )
 
 func (e *goEngine) processUDPSegments(frame *goFrame) {
@@ -27,31 +29,38 @@ func (e *goEngine) processUDPSegments(frame *goFrame) {
 		return
 	}
 	count := (len(packet) - headerLength + int(meta.gsoSize) - 1) / int(meta.gsoSize)
-	if count == 0 {
+	mtu := e.platformIO.mtu()
+	if count == 0 || count > goGSOMaxSegments || headerLength+int(meta.gsoSize) > mtu {
 		return
 	}
 	options := *e.packetReadOptions.Load()
-	buffers := newGoReadBuffers(headerLength+int(meta.gsoSize), count, options)
-	defer buf.ReleaseMulti(buffers)
-	segments := make([][]byte, count)
-	sizes := make([]int, count)
-	for index, buffer := range buffers {
-		segments[index] = buffer.FreeBytes()
+	e.gsoSlots.configure(goGSOMaxSegments, mtu+options.FrontHeadroom+options.RearHeadroom)
+	e.gsoSlots.wake(count)
+	for index := 0; index < count; index++ {
+		buffer := e.gsoSlots.slot(index)
+		buffer.Reset()
+		buffer.Resize(options.FrontHeadroom, 0)
+		buffer.Reserve(options.RearHeadroom)
+		e.gsoSegments[index] = buffer.FreeBytes()
 	}
+	segments := e.gsoSegments[:count]
 	count, err := GSOSplit(packet, GSOOptions{
 		GSOType: GSOUDPL4, HdrLen: uint16(headerLength), GSOSize: meta.gsoSize,
 		CsumStart: meta.checksumStart, CsumOffset: meta.checksumOffset, NeedsCsum: meta.needsChecksum,
-	}, segments, sizes, 0)
+	}, segments, e.gsoSizes[:count], 0)
+	common.ClearArray(segments)
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: split UDP segments"))
 		return
 	}
 	for index := 0; index < count; index++ {
-		buffer := buffers[index]
-		buffer.Truncate(sizes[index])
+		buffer := e.gsoSlots.slot(index)
+		buffer.Truncate(e.gsoSizes[index])
 		options.PostReturn(buffer)
-		e.processFrame(&goFrame{buffer: buffer})
+		e.gsoFrame = goFrame{buffer: buffer, meta: ForwardFrameMeta{dataValid: meta.needsChecksum || meta.dataValid}}
+		e.processFrame(&e.gsoFrame)
 	}
+	e.gsoFrame = goFrame{}
 }
 
 // demuxUDP hands every datagram to the handler, which owns the UDP NAT in this
@@ -60,7 +69,12 @@ func (e *goEngine) demuxUDP(parsed *forwardPacket) {
 	if len(parsed.transport) < header.UDPMinimumSize {
 		return
 	}
-	payload := header.UDP(parsed.transport).Payload()
+	udpHdr := header.UDP(parsed.transport)
+	udpLength := int(udpHdr.Length())
+	if udpLength < header.UDPMinimumSize || udpLength > len(parsed.transport) {
+		return
+	}
+	payload := parsed.transport[header.UDPMinimumSize:udpLength]
 	buffer := buf.NewSize(len(payload))
 	_, _ = buffer.Write(payload)
 	source := parsed.source
@@ -81,21 +95,17 @@ func (e *goEngine) demuxUDP(parsed *forwardPacket) {
 }
 
 type GoPacketConn struct {
-	stack           *Go
-	platformIO      goPlatformIO
-	mtu             int
-	ipVersion       uint8
-	templateLength  int
-	checksumOffload bool
-	template        [header.IPv6MinimumSize + header.UDPMinimumSize]byte
+	stack          *Go
+	platformIO     goPlatformIO
+	ipVersion      uint8
+	templateLength int
+	template       [header.IPv6MinimumSize + header.UDPMinimumSize]byte
 }
 
 func newGoPacketConn(engine *goEngine, ipVersion uint8, client netip.AddrPort) *GoPacketConn {
 	writer := &GoPacketConn{
-		stack:           engine.stack,
-		platformIO:      engine.platformIO,
-		mtu:             engine.stack.mtu,
-		checksumOffload: engine.platformIO.transmitChecksumOffload(),
+		stack:      engine.stack,
+		platformIO: engine.platformIO,
 	}
 	writer.buildTemplate(ipVersion, client)
 	return writer
@@ -154,6 +164,7 @@ func (w *GoPacketConn) preparePacketHeader(packet []byte, payload []byte, destin
 	if w.ipVersion == 4 {
 		ipHdr := header.IPv4(packet[:header.IPv4MinimumSize])
 		ipHdr.SetTotalLength(uint16(w.templateLength + len(payload)))
+		ipHdr.SetID(uint16(w.stack.fragmentIdentification.Add(1)))
 		ipHdr.SetSourceAddr(destination.Addr)
 		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
 		sourceAddress = ipHdr.SourceAddressSlice()
@@ -206,8 +217,9 @@ func (w *GoPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) 
 
 func (w *GoPacketConn) transmit(buffer *buf.Buffer, destination M.Socksaddr) error {
 	payload := buffer.Bytes()
-	fragmented := w.templateLength+len(payload) > w.mtu
-	meta, err := w.preparePacketHeader(buffer.ExtendHeader(w.templateLength), payload, destination, w.checksumOffload && !fragmented)
+	mtu := w.platformIO.mtu()
+	fragmented := w.templateLength+len(payload) > mtu
+	meta, err := w.preparePacketHeader(buffer.ExtendHeader(w.templateLength), payload, destination, !fragmented && w.platformIO.transmitChecksumOffload())
 	if err != nil {
 		if w.ipVersion == 4 && destination.IsIPv6() {
 			return E.New("send IPv6 packet to IPv4 connection")
@@ -216,27 +228,23 @@ func (w *GoPacketConn) transmit(buffer *buf.Buffer, destination M.Socksaddr) err
 	}
 	packet := buffer.Bytes()
 	if !fragmented {
-		return goIgnoreDropped(w.platformIO.writeFrame([][]byte{packet}, meta))
+		return goIgnoreDropped(w.platformIO.writeDatagram(packet, meta))
 	}
 	var (
 		fragments      [][]byte
 		fragmentsBuilt bool
 	)
 	if w.ipVersion == 4 {
-		ipHdr := header.IPv4(packet)
-		ipHdr.SetID(uint16(w.stack.udpIdentification.Add(1)))
-		ipHdr.SetChecksum(0)
-		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
-		fragments, fragmentsBuilt = fragmentIPv4Packet(ipHdr, uint32(w.mtu))
+		fragments, fragmentsBuilt = fragmentIPv4Packet(header.IPv4(packet), uint32(mtu))
 	} else {
-		fragments, fragmentsBuilt = fragmentIPv6Packet(header.IPv6(packet), uint32(w.mtu), w.stack.udpIdentification.Add(1))
+		fragments, fragmentsBuilt = fragmentIPv6Packet(header.IPv6(packet), uint32(mtu), w.stack.fragmentIdentification.Add(1))
 	}
 	if !fragmentsBuilt {
 		return nil
 	}
 	var writeErr error
 	for _, fragment := range fragments {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeFrame([][]byte{fragment}, ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeDatagram(fragment, ForwardFrameMeta{})))
 	}
 	return writeErr
 }

@@ -2,20 +2,20 @@ package tun
 
 import (
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/metacubex/sing-tun/internal/afd"
 	"github.com/metacubex/sing/common"
-	"github.com/metacubex/sing/common/buf"
 	E "github.com/metacubex/sing/common/exceptions"
 	N "github.com/metacubex/sing/common/network"
 
 	"golang.org/x/sys/windows"
 )
 
-const goEngineInlineTransmit = false
+const goEngineTransmits = false
 
 const (
 	goCompletionKeyTun uintptr = iota + 1
@@ -26,24 +26,24 @@ const (
 const goAFDReadEvents = afd.POLL_RECEIVE | afd.POLL_DISCONNECT | afd.POLL_ABORT | afd.POLL_LOCAL_CLOSE | afd.POLL_CONNECT_FAIL
 
 type goWindowsIO struct {
-	stack           *Go
-	tun             *NativeTun
-	iocp            windows.Handle
-	afd             *afd.Device
-	waitPacket      *afd.WaitCompletionPacket
-	waitArmed       bool
-	bridgeArm       windows.Handle
-	bridgeClose     windows.Handle
-	bridgeDone      chan struct{}
-	entries         map[*goAFDEntry]struct{}
-	completions     [goSocketEventBatch + 2]afd.OverlappedEntry
-	receiveBuffers  []*buf.Buffer
-	readWaitOptions N.ReadWaitOptions
+	stack        *Go
+	tun          *NativeTun
+	iocp         windows.Handle
+	afd          *afd.Device
+	waitPacket   *afd.WaitCompletionPacket
+	waitArmed    bool
+	bridgeArm    windows.Handle
+	bridgeClose  windows.Handle
+	bridgeDone   chan struct{}
+	entries      map[*goAFDEntry]struct{}
+	completions  [goSocketEventBatch + 2]afd.OverlappedEntry
+	receiveSlots goReadSlots
 	// wintun's read-wait event is auto-reset and only set by the driver when it appends to
 	// the ring; WintunReceivePacket neither re-signals nor resets it (wintun api/session.c:
 	// CreateEventW(&SecurityAttributes, FALSE, FALSE, NULL)).
 	ringDrained         bool
 	droppedEngineFrames goDropCounter
+	wakeAccess          sync.RWMutex
 	closing             atomic.Bool
 	droppedDataFrames   goDropCounter
 }
@@ -139,6 +139,10 @@ func (o *goWindowsIO) armReadWait() (bool, error) {
 	return false, nil
 }
 
+func (o *goWindowsIO) setDeviceReadEnabled(enabled bool) error {
+	return nil
+}
+
 func (o *goWindowsIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
 	tunReadable := !o.ringDrained
 	if o.ringDrained {
@@ -160,12 +164,12 @@ func (o *goWindowsIO) wait(timeout time.Duration, events []goSocketEvent) (bool,
 		waitMillis = uint32((timeout + time.Millisecond - 1) / time.Millisecond)
 	}
 	var removed uint32
-	err := afd.GetQueuedCompletionStatusEx(o.iocp, &o.completions[0], uint32(len(o.completions)), &removed, waitMillis, false)
-	if err != nil {
-		if err == windows.WAIT_TIMEOUT {
+	errno := afd.GetQueuedCompletionStatusEx(o.iocp, &o.completions[0], uint32(len(o.completions)), &removed, waitMillis, false)
+	if errno != 0 {
+		if errno == windows.WAIT_TIMEOUT {
 			return tunReadable, 0, nil
 		}
-		return false, 0, E.Cause(err, "go: wait for completion")
+		return false, 0, E.Cause(errno, "go: wait for completion")
 	}
 	socketCount := 0
 	for index := uint32(0); index < removed; index++ {
@@ -229,9 +233,6 @@ func (o *goWindowsIO) registerSocket(socket *goSocket, token uint32, interest ui
 	}
 	entry := &goAFDEntry{baseHandle: baseHandle, token: token, interest: interest}
 	entry.pinner.Pin(entry)
-	if o.entries == nil {
-		o.entries = make(map[*goAFDEntry]struct{})
-	}
 	o.entries[entry] = struct{}{}
 	socket.entry = entry
 	if interest == 0 {
@@ -286,21 +287,12 @@ func (o *goWindowsIO) unregisterSocket(socket *goSocket) {
 }
 
 func (o *goWindowsIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
-	if o.receiveBuffers == nil || o.readWaitOptions != options {
-		o.releaseReadBuffers()
-		if o.receiveBuffers == nil {
-			o.receiveBuffers = make([]*buf.Buffer, goReadBatch)
-		}
-		o.readWaitOptions = options
-	}
-	limit := common.Min(len(frames), len(o.receiveBuffers))
+	o.receiveSlots.configure(o.stack.profile.readBatch, o.stack.mtu+options.FrontHeadroom+options.RearHeadroom)
+	limit := common.Min(len(frames), o.stack.profile.readBatch)
+	o.receiveSlots.wake(limit)
 	count := 0
 	for count < limit {
-		buffer := o.receiveBuffers[count]
-		if buffer == nil {
-			buffer = goNewBufferSize(options, o.stack.mtu)
-			o.receiveBuffers[count] = buffer
-		}
+		buffer := o.receiveSlots.slot(count)
 		buffer.Reset()
 		buffer.Resize(options.FrontHeadroom, 0)
 		buffer.Reserve(options.RearHeadroom)
@@ -321,13 +313,8 @@ func (o *goWindowsIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (in
 	return count, false, nil
 }
 
-func goFatalReadError(err error) bool {
-	return true
-}
-
 func (o *goWindowsIO) releaseReadBuffers() {
-	buf.ReleaseMulti(o.receiveBuffers)
-	common.ClearArray(o.receiveBuffers)
+	o.receiveSlots.sleep()
 }
 
 func (o *goWindowsIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
@@ -339,7 +326,16 @@ func (o *goWindowsIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	return err
 }
 
-func (o *goWindowsIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
+func (o *goWindowsIO) writePacket(packet []byte, meta ForwardFrameMeta) error {
+	frame := [1][]byte{packet}
+	return o.writeFrame(frame[:], meta)
+}
+
+func (o *goWindowsIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
+	return o.writePacket(packet, meta)
+}
+
+func (o *goWindowsIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoConn, segmentEnd uint64) error {
 	backoff := goTransmitBackoffMin
 	waited := time.Duration(0)
 	for {
@@ -361,11 +357,18 @@ func (o *goWindowsIO) writeData(frame [][]byte, meta ForwardFrameMeta) error {
 }
 
 func (o *goWindowsIO) transmitFrame(frame [][]byte) error {
+	if o.closing.Load() {
+		return os.ErrClosed
+	}
 	err := o.tun.transmitGather(frame)
 	if err == nil || err == windows.ERROR_BUFFER_OVERFLOW || err == os.ErrClosed {
 		return err
 	}
 	return E.Cause(err, "go: wintun send")
+}
+
+func (o *goWindowsIO) transmitBacklogBelowBatch(conn *GoConn) bool {
+	return true
 }
 
 func (o *goWindowsIO) transmitPrefix() int {
@@ -376,24 +379,43 @@ func (o *goWindowsIO) transmitChecksumOffload() bool {
 	return false
 }
 
+func (o *goWindowsIO) mtu() int {
+	return o.stack.mtu
+}
+
+func (o *goWindowsIO) supportsSockets() bool {
+	return true
+}
+
 func (o *goWindowsIO) transmitSegmentOffload() bool {
 	return false
 }
 
-func (o *goWindowsIO) armTransmitWritable() (bool, error) {
-	return false, nil
+func (o *goWindowsIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error) {
+	return nil, nil
 }
 
-func (o *goWindowsIO) takeTransmitWritable() bool {
-	return false
+func (o *goWindowsIO) takeTransmitWritable(writable []*goBlockedWriters) []*goBlockedWriters {
+	return writable
 }
 
 func (o *goWindowsIO) wake() {
+	o.wakeAccess.RLock()
+	defer o.wakeAccess.RUnlock()
+	if o.closing.Load() {
+		return
+	}
 	_ = windows.PostQueuedCompletionStatus(o.iocp, 0, goCompletionKeyWake, nil)
 }
 
 func (o *goWindowsIO) close() error {
-	o.closing.Store(true)
+	o.wakeAccess.Lock()
+	closing := o.closing.Swap(true)
+	o.wakeAccess.Unlock()
+	if closing {
+		return nil
+	}
+	o.receiveSlots.release()
 	var err error
 	if o.waitPacket != nil {
 		err = E.Errors(o.waitPacket.Cancel(), o.waitPacket.Close())
@@ -402,12 +424,72 @@ func (o *goWindowsIO) close() error {
 		<-o.bridgeDone
 		err = E.Errors(windows.CloseHandle(o.bridgeArm), windows.CloseHandle(o.bridgeClose))
 	}
-	err = E.Errors(err, o.afd.Close(), windows.CloseHandle(o.iocp))
 	for entry := range o.entries {
-		entry.pinner.Unpin()
+		entry.interest = 0
+		entry.cancelled = true
+		if entry.armed {
+			err = E.Errors(err, o.afd.Cancel(&entry.ioStatusBlock))
+		} else {
+			o.releaseEntry(entry)
+		}
 	}
-	o.entries = nil
+	err = E.Errors(err, o.afd.Close())
+	err = E.Errors(err, o.drainClosingEntries(goShutdownBudget))
+	if len(o.entries) == 0 {
+		return E.Errors(err, windows.CloseHandle(o.iocp))
+	}
+	go o.finishClose()
 	return err
+}
+
+func (o *goWindowsIO) drainClosingEntries(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for len(o.entries) > 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil
+		}
+		waitMillis := uint32((remaining + time.Millisecond - 1) / time.Millisecond)
+		var removed uint32
+		errno := afd.GetQueuedCompletionStatusEx(o.iocp, &o.completions[0], uint32(len(o.completions)), &removed, waitMillis, false)
+		if errno == windows.WAIT_TIMEOUT {
+			return nil
+		}
+		if errno != 0 {
+			return E.Cause(errno, "go: drain cancelled socket polls")
+		}
+		for index := uint32(0); index < removed; index++ {
+			completion := &o.completions[index]
+			if completion.CompletionKey != 0 {
+				continue
+			}
+			entry := (*goAFDEntry)(unsafe.Pointer(completion.Overlapped))
+			if _, pending := o.entries[entry]; pending {
+				entry.armed = false
+				o.releaseEntry(entry)
+			}
+		}
+		common.ClearArray(o.completions[:removed])
+	}
+	return nil
+}
+
+func (o *goWindowsIO) finishClose() {
+	logged := false
+	for len(o.entries) > 0 {
+		err := o.drainClosingEntries(time.Second)
+		if err != nil {
+			if !logged {
+				o.stack.logger.Error(err)
+				logged = true
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	err := windows.CloseHandle(o.iocp)
+	if err != nil {
+		o.stack.logger.Error(E.Cause(err, "go: close completion port"))
+	}
 }
 
 func (o *goWindowsIO) flush() {
