@@ -40,6 +40,7 @@ type StackOptions struct {
 	Handler                Handler
 	Logger                 logger.Logger
 	ForwarderBindInterface bool
+	ForwardMulticast       bool
 	IncludeAllNetworks     bool
 	InterfaceFinder        control.InterfaceFinder
 	TCPCongestionControl   string

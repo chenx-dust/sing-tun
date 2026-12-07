@@ -1132,6 +1132,81 @@ func TestGoStackUDPGSOBoundsCheck(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte("C"), 50), segments[2])
 }
 
+func TestGoStackUDPForwardMulticast(t *testing.T) {
+	type udpMsg struct {
+		destination M.Socksaddr
+		payload     string
+	}
+
+	t.Run("disabled_by_default", func(t *testing.T) {
+		received := make(chan udpMsg, 4)
+		handler := &testHandler{
+			udp: func(_ context.Context, _ netip.AddrPort, b *buf.Buffer, meta M.Metadata, _ func(N.PacketConn) N.PacketWriter) {
+				received <- udpMsg{destination: meta.Destination, payload: string(b.Bytes())}
+				b.Release()
+			},
+		}
+		_, mockIO := newGoMockStack(t, handler, nil)
+
+		mockIO.push(udpPacket(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("224.0.0.251"), 5353, []byte("mdns4")))
+		mockIO.push(udpPacket(netip.MustParseAddr("fd00::2"), netip.MustParseAddr("ff02::fb"), 5353, []byte("mdns6")))
+
+		select {
+		case got := <-received:
+			t.Fatalf("expected multicast UDP to be dropped when disabled, got %s %q", got.destination, got.payload)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		receivedUDP := make(chan udpMsg, 4)
+		receivedTCP := make(chan M.Socksaddr, 2)
+		handler := &testHandler{
+			tcp: func(_ context.Context, conn net.Conn, meta M.Metadata) error {
+				_ = conn.Close()
+				receivedTCP <- meta.Destination
+				return nil
+			},
+			udp: func(_ context.Context, _ netip.AddrPort, b *buf.Buffer, meta M.Metadata, _ func(N.PacketConn) N.PacketWriter) {
+				receivedUDP <- udpMsg{destination: meta.Destination, payload: string(b.Bytes())}
+				b.Release()
+			},
+		}
+		_, mockIO := newGoMockStack(t, handler, func(options *StackOptions) {
+			options.ForwardMulticast = true
+		})
+
+		mockIO.push(udpPacket(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("224.0.0.251"), 5353, []byte("mdns4")))
+		mockIO.push(udpPacket(netip.MustParseAddr("fd00::2"), netip.MustParseAddr("ff02::fb"), 5353, []byte("mdns6")))
+
+		got := make(map[string]string, 2)
+		for i := 0; i < 2; i++ {
+			select {
+			case msg := <-receivedUDP:
+				got[msg.destination.String()] = msg.payload
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for forwarded multicast UDP packet")
+			}
+		}
+		require.Equal(t, map[string]string{
+			"224.0.0.251:5353": "mdns4",
+			"[ff02::fb]:5353":  "mdns6",
+		}, got)
+
+		// Subnet broadcast UDP and multicast TCP must still be dropped.
+		mockIO.push(udpPacket(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("198.18.0.3"), 5353, []byte("bcast")))
+		mockIO.push(buildTCPSegment(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("224.0.0.251"), 42001, 443, 100, 0, header.TCPFlagSyn, 65535, nil, nil))
+
+		select {
+		case msg := <-receivedUDP:
+			t.Fatalf("expected broadcast UDP to be dropped, got %s %q", msg.destination, msg.payload)
+		case dst := <-receivedTCP:
+			t.Fatalf("expected multicast TCP to be dropped, got %s", dst)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+}
+
 // -----------------------------------------------------------------------------
 // 5. ICMP: Local Echo, Remote ErrReset, ErrDrop, Generic Error (No Fake Echo!), (nil, nil)
 // -----------------------------------------------------------------------------
