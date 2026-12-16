@@ -69,10 +69,31 @@ func New(options Options) (Tun, error) {
 			return nil, E.Errors(err, unix.Close(tunFd))
 		}
 	} else {
+		err := unix.SetNonblock(options.FileDescriptor, true)
+		if err != nil {
+			if !errors.Is(err, unix.EBADF) {
+				_ = unix.Close(options.FileDescriptor)
+			}
+			return nil, E.Cause(err, "set nonblock")
+		}
+		vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
+		if err != nil {
+			if options.Logger != nil {
+				options.Logger.Warn(E.Cause(err, "check IFF_VNET_HDR enabled"))
+			}
+		}
 		nativeTun = &NativeTun{
 			tunFd:   options.FileDescriptor,
 			tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
 			options: options,
+		}
+		if vnetHdrEnabled {
+			err = nativeTun.enableGSO()
+			if err != nil {
+				if options.Logger != nil {
+					options.Logger.Warn(err)
+				}
+			}
 		}
 	}
 	return nativeTun, nil
@@ -392,7 +413,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 }
 
 func (t *NativeTun) vnetHeaderEnabled() (bool, error) {
-	return checkVNETHDREnabled(t.tunFd, t.options.Name)
+	return checkVNETHDREnabled(t.tunFd)
 }
 
 func (t *NativeTun) configure(tunLink netlink.Link) error {
@@ -424,10 +445,18 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	if t.options.GSO {
-		err = t.enableGSO()
-		if err != nil {
+		vnetHdrEnabled, vnetErr := checkVNETHDREnabled(t.tunFd)
+		if vnetErr != nil {
 			if t.options.Logger != nil {
-				t.options.Logger.Warn(err)
+				t.options.Logger.Warn(E.Cause(vnetErr, "enable offload: check IFF_VNET_HDR enabled"))
+			}
+		} else if !vnetHdrEnabled {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn("enable offload: IFF_VNET_HDR not enabled")
+			}
+		} else if vnetErr = t.enableGSO(); vnetErr != nil {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(vnetErr)
 			}
 		}
 	}
@@ -512,23 +541,24 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	vnetHdrEnabled, err := checkVNETHDREnabled(t.tunFd, t.options.Name)
-	if err != nil {
-		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
-	}
-	if !vnetHdrEnabled {
-		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
-	}
-	err = setTCPOffload(t.tunFd)
-	if err != nil {
-		return E.Cause(err, "enable TCP offload")
-	}
 	t.vnetHdr = true
 	t.writeBuffer = make([]byte, virtioNetHdrLen+int(gsoMaxSize))
 	t.tcpGROTable = newTCPGROTable()
 	t.udpGROTable = newUDPGROTable()
-	err = setUDPOffload(t.tunFd)
+	err := setTCPOffload(t.tunFd)
 	if err != nil {
+		t.gro.disableUDPGRO()
+		if errors.Is(err, unix.EPERM) && t.options.FileDescriptor != 0 {
+			if len(t.options.Inet4Address) == 0 || t.probeTCPGRO() != nil {
+				t.gro.disableTCPGRO()
+			}
+		} else {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(E.Cause(err, "enable offload: set tcp offload"))
+			}
+			t.gro.disableTCPGRO()
+		}
+	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
 	}
 	return nil
@@ -537,6 +567,9 @@ func (t *NativeTun) enableGSO() error {
 func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
+	}
+	if t.options.FileDescriptor != 0 {
+		return common.Close(common.PtrOrNil(t.tunFile))
 	}
 	if t.options.DNSModeOrDefault() != DNSModeDisabled {
 		t.unsetSearchDomainForSystemdResolved()
