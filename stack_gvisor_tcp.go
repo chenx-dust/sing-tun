@@ -101,9 +101,9 @@ func (f *TCPForwarder) Forward(r *tcp.ForwarderRequest) {
 	}
 	r.Complete(false)
 	endpoint.SocketOptions().SetKeepAlive(true)
-	keepAliveIdle := tcpip.KeepaliveIdleOption(15 * time.Second)
+	keepAliveIdle := tcpip.KeepaliveIdleOption(2 * time.Hour)
 	endpoint.SetSockOpt(&keepAliveIdle)
-	keepAliveInterval := tcpip.KeepaliveIntervalOption(15 * time.Second)
+	keepAliveInterval := tcpip.KeepaliveIntervalOption(75 * time.Second)
 	endpoint.SetSockOpt(&keepAliveInterval)
 	tcpConn := gonet.NewTCPConn(&wq, endpoint)
 	lAddr := tcpConn.RemoteAddr()

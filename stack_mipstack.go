@@ -84,8 +84,8 @@ func (s *Mipstack) config() mipstack.Config {
 		TCP: mipstack.TCPSocketDefaults{
 			KeepAlive: true,
 			KeepAliveConfig: mipstack.KeepAliveConfig{
-				Idle:     15 * time.Second,
-				Interval: 15 * time.Second,
+				Idle:     2 * time.Hour,
+				Interval: 75 * time.Second,
 			},
 			CongestionControl: s.tcpCongestionControl,
 		},
